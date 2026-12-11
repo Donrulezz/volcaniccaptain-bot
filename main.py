@@ -46,6 +46,9 @@ from forecasting_tools import (
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
+# Optional Sentry Agent Tracing (off unless SENTRY_DSN is set); see tracing.py.
+import tracing
+
 
 ##################################### MODEL CHOICE #####################################
 # Owner's setup (VolcanicCaptain-bot, Dec 2026). Models are picked from the keys
@@ -207,23 +210,43 @@ class FallTemplateBot2026(ForecastBot):
 
     ##################################### RESEARCH #####################################
 
+    async def _run_individual_question(self, question: MetaculusQuestion):
+        # One Sentry agent span per question (no-op when tracing is off).
+        with tracing.question_span(question) as span:
+            report = await super()._run_individual_question(question)
+            tracing.record_question_result(span, report)
+            return report
+
     async def run_research(self, question: MetaculusQuestion) -> str:
         # Never lose a question because research failed (quota, outage, search
         # tool not available on the key): fall back to the forecaster model
         # without tools, and finally to no research at all.
         try:
-            return await self._run_research_primary(question)
+            with tracing.tool_span(
+                "web_research",
+                "Search the web for news and base rates relevant to the question",
+                {"question_url": question.page_url or "", "researcher": GeneralLlm.to_model_name(self.get_llm("researcher"))},
+            ) as span:
+                research = await self._run_research_primary(question)
+                tracing.record_tool_result(span, research)
+                return research
         except Exception as error:
             logger.warning(
                 f"Research failed for {question.page_url} ({type(error).__name__}: {str(error)[:300]}). "
                 "Falling back to research without a search tool."
             )
         try:
-            fallback_prompt = self._get_research_prompt(question, "fallback")
-            research = await self.get_llm("default", "llm").invoke(
-                fallback_prompt
-                + "\n\nYou have no web access right now. Say so, then give only background you are confident about and the base rates that matter."
-            )
+            with tracing.tool_span(
+                "research_fallback",
+                "Background and base rates from the forecaster model without web access",
+                {"question_url": question.page_url or ""},
+            ) as span:
+                fallback_prompt = self._get_research_prompt(question, "fallback")
+                research = await self.get_llm("default", "llm").invoke(
+                    fallback_prompt
+                    + "\n\nYou have no web access right now. Say so, then give only background you are confident about and the base rates that matter."
+                )
+                tracing.record_tool_result(span, research)
             logger.info(f"Fallback research for URL {question.page_url}:\n{research}")
             return research
         except Exception as error:
@@ -814,6 +837,7 @@ if __name__ == "__main__":
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
 
     check_environment(strict=True)
+    tracing.init_tracing(run_mode)
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
@@ -872,66 +896,67 @@ if __name__ == "__main__":
     # Dispatch on mode. Each branch produces a list of ForecastReport (or
     # exceptions, since return_exceptions=True) which then flows into the
     # summary printers below.
-    client = MetaculusClient()
-    if run_mode == "tournament":
-        seasonal_tournament_reports = []
-        if seasonal_forecasting:
-            seasonal_tournament_reports = asyncio.run(
+    with tracing.run_span(run_mode):
+        client = MetaculusClient()
+        if run_mode == "tournament":
+            seasonal_tournament_reports = []
+            if seasonal_forecasting:
+                seasonal_tournament_reports = asyncio.run(
+                    template_bot.forecast_on_tournament(
+                        client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                    )
+                )
+            else:
+                logger.info("Seasonal AI tournament skipped (SEASONAL_FORECASTING is not 'on')")
+            minibench_reports = asyncio.run(
                 template_bot.forecast_on_tournament(
-                    client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                    client.CURRENT_MINIBENCH_ID, return_exceptions=True
                 )
             )
-        else:
-            logger.info("Seasonal AI tournament skipped (SEASONAL_FORECASTING is not 'on')")
-        minibench_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_MINIBENCH_ID, return_exceptions=True
-            )
-        )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
-    elif run_mode == "metaculus_cup":
-        # The Metaculus Cup may be uninitialized near the start of a season
-        # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
-        # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
-        # targets here.
-        template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
-            )
-        )
-    elif run_mode == "test_questions":
-        # The bot-testing-area tournament contains all question types and is
-        # the recommended target for smoke-testing your bot.
-        # https://www.metaculus.com/tournament/bot-testing-area/
-        template_bot.skip_previously_forecasted_questions = False
-        max_questions = _env("TEST_MAX_QUESTIONS")
-        if max_questions and max_questions.isdigit() and int(max_questions) > 0:
-            # Small smoke test: the first N questions, taking one of each
-            # question type in turn (binary first) so N=3 covers binary,
-            # numeric and multiple choice when the area has them.
-            test_questions = client.get_all_open_questions_from_tournament("bot-testing-area")
-            test_questions.sort(key=lambda q: not isinstance(q, BinaryQuestion))
-            by_type: dict[str, list] = {}
-            for question in test_questions:
-                by_type.setdefault(type(question).__name__, []).append(question)
-            mixed = [
-                question
-                for group in itertools.zip_longest(*by_type.values())
-                for question in group
-                if question is not None
-            ]
-            forecast_reports = asyncio.run(
-                template_bot.forecast_questions(
-                    mixed[: int(max_questions)], return_exceptions=True
-                )
-            )
-        else:
+            forecast_reports = seasonal_tournament_reports + minibench_reports
+        elif run_mode == "metaculus_cup":
+            # The Metaculus Cup may be uninitialized near the start of a season
+            # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
+            # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
+            # targets here.
+            template_bot.skip_previously_forecasted_questions = False
             forecast_reports = asyncio.run(
                 template_bot.forecast_on_tournament(
-                    "bot-testing-area", return_exceptions=True
+                    client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
                 )
             )
+        elif run_mode == "test_questions":
+            # The bot-testing-area tournament contains all question types and is
+            # the recommended target for smoke-testing your bot.
+            # https://www.metaculus.com/tournament/bot-testing-area/
+            template_bot.skip_previously_forecasted_questions = False
+            max_questions = _env("TEST_MAX_QUESTIONS")
+            if max_questions and max_questions.isdigit() and int(max_questions) > 0:
+                # Small smoke test: the first N questions, taking one of each
+                # question type in turn (binary first) so N=3 covers binary,
+                # numeric and multiple choice when the area has them.
+                test_questions = client.get_all_open_questions_from_tournament("bot-testing-area")
+                test_questions.sort(key=lambda q: not isinstance(q, BinaryQuestion))
+                by_type: dict[str, list] = {}
+                for question in test_questions:
+                    by_type.setdefault(type(question).__name__, []).append(question)
+                mixed = [
+                    question
+                    for group in itertools.zip_longest(*by_type.values())
+                    for question in group
+                    if question is not None
+                ]
+                forecast_reports = asyncio.run(
+                    template_bot.forecast_questions(
+                        mixed[: int(max_questions)], return_exceptions=True
+                    )
+                )
+            else:
+                forecast_reports = asyncio.run(
+                    template_bot.forecast_on_tournament(
+                        "bot-testing-area", return_exceptions=True
+                    )
+                )
 
     template_bot.log_report_summary(forecast_reports)
     print_run_summary_banner(
@@ -939,3 +964,4 @@ if __name__ == "__main__":
         will_publish=publish_to_metaculus,
         tournament_url=TOURNAMENT_URLS.get(run_mode),
     )
+    tracing.flush()

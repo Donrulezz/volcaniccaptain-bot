@@ -41,6 +41,8 @@ jobs:
           ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
           ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Optional Sentry Agent Tracing (off when the secret is missing)
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
           # Optional model overrides (Settings --> Secrets and variables --> Actions --> Variables)
           FORECASTER_MODEL: ${{ vars.FORECASTER_MODEL }}
           PARSER_MODEL: ${{ vars.PARSER_MODEL }}
