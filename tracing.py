@@ -204,6 +204,20 @@ def tool_span(tool_name: str, description: str, arguments: dict[str, Any]) -> It
             raise
 
 
+@contextlib.contextmanager
+def wait_span(resource: str) -> Iterator[Any]:
+    """Time spent queueing for a shared resource, kept apart from the work itself."""
+    if not _enabled:
+        yield None
+        return
+    import sentry_sdk
+
+    with sentry_sdk.start_span(
+        name=f"wait for {resource}", attributes={"sentry.op": "queue.wait"}
+    ) as span:
+        yield span
+
+
 def record_tool_result(span: Any, result: str) -> None:
     if span is None:
         return

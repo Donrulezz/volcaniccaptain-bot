@@ -225,14 +225,21 @@ class FallTemplateBot2026(ForecastBot):
         # tool not available on the key): fall back to the forecaster model
         # without tools, and finally to no research at all.
         try:
-            with tracing.tool_span(
-                "web_research",
-                "Search the web for news and base rates relevant to the question",
-                {"question_url": question.page_url or "", "researcher": GeneralLlm.to_model_name(self.get_llm("researcher"))},
-            ) as span:
-                research = await self._run_research_primary(question)
-                tracing.record_tool_result(span, research)
-                return research
+            # Wait for the research slot outside the tool span. Otherwise the
+            # tool's duration in Sentry includes the time spent in this queue.
+            with tracing.wait_span("research slot"):
+                await self._concurrency_limiter.acquire()
+            try:
+                with tracing.tool_span(
+                    "web_research",
+                    "Search the web for news and base rates relevant to the question",
+                    {"question_url": question.page_url or "", "researcher": GeneralLlm.to_model_name(self.get_llm("researcher"))},
+                ) as span:
+                    research = await self._run_research_primary(question)
+                    tracing.record_tool_result(span, research)
+                    return research
+            finally:
+                self._concurrency_limiter.release()
         except Exception as error:
             logger.warning(
                 f"Research failed for {question.page_url} ({type(error).__name__}: {str(error)[:300]}). "
@@ -260,39 +267,38 @@ class FallTemplateBot2026(ForecastBot):
             return "No research is available for this question. Rely on the question text, base rates and the status quo."
 
     async def _run_research_primary(self, question: MetaculusQuestion) -> str:
-        async with self._concurrency_limiter:
+        research = ""
+        researcher = self.get_llm("researcher")
+
+        prompt = self._get_research_prompt(question, researcher)
+
+        if isinstance(researcher, GeneralLlm):
+            research = await researcher.invoke(prompt)
+        elif (
+            researcher == "asknews/news-summaries"
+            or researcher == "asknews/deep-research/low-depth"
+            or researcher == "asknews/deep-research/medium-depth"
+            or researcher == "asknews/deep-research/high-depth"
+        ):
+            research = await AskNewsSearcher().call_preconfigured_version(
+                researcher, prompt
+            )
+        elif researcher.startswith("smart-searcher"):
+            model_name = researcher.removeprefix("smart-searcher/")
+            searcher = SmartSearcher(
+                model=model_name,
+                temperature=0,
+                num_searches_to_run=2,
+                num_sites_per_search=10,
+                use_advanced_filters=False,
+            )
+            research = await searcher.invoke(prompt)
+        elif not researcher or researcher == "None" or researcher == "no_research":
             research = ""
-            researcher = self.get_llm("researcher")
-
-            prompt = self._get_research_prompt(question, researcher)
-
-            if isinstance(researcher, GeneralLlm):
-                research = await researcher.invoke(prompt)
-            elif (
-                researcher == "asknews/news-summaries"
-                or researcher == "asknews/deep-research/low-depth"
-                or researcher == "asknews/deep-research/medium-depth"
-                or researcher == "asknews/deep-research/high-depth"
-            ):
-                research = await AskNewsSearcher().call_preconfigured_version(
-                    researcher, prompt
-                )
-            elif researcher.startswith("smart-searcher"):
-                model_name = researcher.removeprefix("smart-searcher/")
-                searcher = SmartSearcher(
-                    model=model_name,
-                    temperature=0,
-                    num_searches_to_run=2,
-                    num_sites_per_search=10,
-                    use_advanced_filters=False,
-                )
-                research = await searcher.invoke(prompt)
-            elif not researcher or researcher == "None" or researcher == "no_research":
-                research = ""
-            else:
-                research = await self.get_llm("researcher", "llm").invoke(prompt)
-            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
-            return research
+        else:
+            research = await self.get_llm("researcher", "llm").invoke(prompt)
+        logger.info(f"Found Research for URL {question.page_url}:\n{research}")
+        return research
 
     @staticmethod
     def _get_research_prompt(
@@ -860,6 +866,9 @@ if __name__ == "__main__":
         research_reports_per_question=1,
         predictions_per_research_report=predictions_per_report(),
         use_research_summary_to_forecast=False,
+        # The summary never reached the forecasters (see the line above), but every
+        # question waited for it. The full research is still in the comment.
+        enable_summarize_research=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
