@@ -211,6 +211,25 @@ def record_tool_result(span: Any, result: str) -> None:
     span.set_attribute("research.chars", len(result))
 
 
+async def drain() -> None:
+    """Let LiteLLM finish its background success callbacks for this question.
+
+    They close the chat spans. LiteLLM runs them in a queue on the event loop,
+    so the last model call before the loop closes otherwise loses its span.
+    Never raises and never waits more than 5 seconds.
+    """
+    if not _enabled:
+        return
+    import asyncio
+
+    try:
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=5)
+    except Exception as error:
+        logger.debug("LiteLLM callback drain skipped: %r", error)
+
+
 def flush() -> None:
     if _enabled:
         import sentry_sdk

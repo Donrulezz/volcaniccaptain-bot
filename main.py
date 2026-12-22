@@ -213,7 +213,10 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_individual_question(self, question: MetaculusQuestion):
         # One Sentry agent span per question (no-op when tracing is off).
         with tracing.question_span(question) as span:
-            report = await super()._run_individual_question(question)
+            try:
+                report = await super()._run_individual_question(question)
+            finally:
+                await tracing.drain()
             tracing.record_question_result(span, report)
             return report
 
